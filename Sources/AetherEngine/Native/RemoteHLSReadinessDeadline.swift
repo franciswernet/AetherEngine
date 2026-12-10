@@ -32,7 +32,7 @@ struct RemoteHLSReadinessDeadline {
     /// segment-head read it then performs, or the deadline would fail sessions the probe was about to
     /// reroute. Everything healthy disarms in the first second, so the budget only ever costs the
     /// sessions that were going to hang anyway.
-    static let defaultBudgetSeconds: Double = 45
+    static let defaultBudgetSeconds: Double = 180 // WinFlix: was 45; a Plex 4K transcode can take longer to start
 
     /// AE#1123: an hour. A host with a reason to wait longer (a server conversion that takes most of a
     /// minute to emit its first segment) gets that, but no request turns into a tick count that could

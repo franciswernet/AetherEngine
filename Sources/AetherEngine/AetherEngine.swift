@@ -3108,6 +3108,10 @@ public final class AetherEngine: ObservableObject {
     /// offset by the session zero on live / mid-stream-joined sources (#107). Forwarder; subscribe to `clock.$sourceTime`.
     public var sourceTime: Double { clock.sourceTime }
 
+    /// Telebon: where the source's own timeline starts (source PTS of the zero of `currentTime`). Subtitle cues
+    /// are stamped on the source axis, so on a zero-based clock (catch-up) they sit this far above `sourceTime`.
+    public var presentationOrigin: Double { sourcePresentationOrigin }
+
     /// Whether `sourceTime` is known to follow the displayed frame (AE#616). Forwarder; subscribe to
     /// `clock.$sourceTimeFollowsPicture`.
     public var sourceTimeFollowsPicture: Bool { clock.sourceTimeFollowsPicture }
