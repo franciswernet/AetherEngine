@@ -119,6 +119,8 @@ public final class HLSVideoEngine: @unchecked Sendable {
     /// Caller-chosen audio stream index; nil falls back to `av_find_best_stream`. Enables
     /// host-driven track switching via `AetherEngine.selectAudioTrack(index:)` reload.
     private let audioSourceStreamIndexOverride: Int32?
+    /// WinFlix: LoadOptions.omitsAudio. Set before start().
+    var omitsAudio = false
     /// AE#641: the source audio streams this session already found undecodable (their bridge decoded
     /// nothing). When the pick lands on one again, the cascade goes straight to its video-only tail.
     let undecodableAudioStreamIndices: Set<Int32>
@@ -2663,7 +2665,9 @@ public final class HLSVideoEngine: @unchecked Sendable {
             }
         }
         let audioStreamIndex: Int32
-        if let override = audioSourceStreamIndexOverride {
+        if omitsAudio {
+            audioStreamIndex = -1
+        } else if let override = audioSourceStreamIndexOverride {
             if Self.isAudioStream(demuxer: audioDem, index: override) {
                 audioStreamIndex = override
                 EngineLog.emit(
