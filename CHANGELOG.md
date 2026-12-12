@@ -12,6 +12,115 @@ the public-API contract.
 
 _Nothing yet._
 
+## [7.82.0] - 2026-12-11
+
+### Added
+
+- **`setFillPictureArea(_:scaling:animated:)` can fit the area instead of covering the view (Sodalite#271).**
+  `.cover` stays the default. `.fit` zooms past bars painted into the frame only until the picture touches
+  the view on one axis, so a 2.39 film in a 16:9 file fills an iPhone's width without losing its sides.
+  `PictureFillGeometry.transform(...)`, `planeRect` and `changesPicture` take the same `scaling`.
+
+- **`LoadOptions.ewaLanczos` runs libplacebo's EWA Lanczos where the ratio repeats (AE#1229).** The separable
+  Lanczos-3 scales rows, then columns, so diagonal edges step more than level ones. `EWALanczosSettings` picks
+  `ewa_lanczos` (the default), `ewa_lanczossharp` or `ewa_lanczos4sharpest`, with libplacebo's radius, blur,
+  cutoff and anti-ringing, in one radial pass per plane. At 2x and 3x (1080p and 720p to 4K) it takes 5.3 to
+  6.0 ms a frame on an Apple TV 4K (A15), about twice Lanczos-3's 2.5 to 2.8 ms and well inside a 60 fps
+  budget. It has about half the jaggies and a third of the aliasing on diagonals, at 0.1 to 0.5 VMAF NEG
+  below. SD, HDV and every other ratio keep Lanczos-3, since EWA there needs a slower kernel (20 ms for 480p on
+  the A15) and scored lower. A 1080p cropped a few samples is scaled 2x and centered with a border of
+  up to 8 samples. An overrun falls back to Lanczos-3 for the session, and a second one for the process. A
+  kernel the device cannot build runs Lanczos-3 as well, and a new one mid-stream is built off the decoder's
+  thread.
+  `UpscaleStatus.ewaLanczos` says what runs, and `aetherctl play --ewa-lanczos ewa_lanczos` sets it. Port and
+  measurements by classicjazz.
+
+- **`LoadOptions.hdr10PlusHandling = .strip` presents an H.264 / HEVC HDR10+ source as plain HDR10.** There was no way to
+  play such a title without its dynamic metadata, so a host could not show the two side by side or work
+  around a panel that handles HDR10+ badly. Now the native path removes the ST 2094-40 SEI messages and
+  side data before muxing (other messages in the same SEI unit, such as mastering display or captions, stay),
+  the software host attaches no HDR10+ to its frames, and `videoFormat` reads `.hdr10`. Dolby Vision RPUs and
+  the static HDR10 metadata stay, and `preferHDR10PlusOverForcedDolbyVision` no longer yields to HDR10+ the
+  session strips. On the native path an AV1 source keeps its HDR10+ OBU metadata, and a `nativeRemoteHLS`
+  session plays the origin's segments untouched. The default, `.keep`, changes nothing.
+
+- **`setVideoPacketMetadataObserver(_:)` hands a host each video packet's Dolby Vision RPU and HDR10+ payload.**
+  A host that wanted to show the per-frame metadata (L1 levels, trims, the HDR10+ curve) had to open the file a
+  second time and demux it itself. Now the native path's producer reports every packet it muxes as a
+  `VideoPacketMetadata`: source time, keyframe flag, the RPU NAL unit and the T.35 payload, read as the packet
+  arrives, before the Profile 7 conversion, the RPU gap fill and stripping, with the producer epoch. A frame the
+  file gives no RPU reads nil. H.264 and HEVC only, an AV1 source reports neither. Off until a host installs an
+  observer.
+
+### Changed
+
+- **The automatic upscaler scales 720p with Lanczos, not super resolution then MetalFX (AE#1229).** Above SD
+  (wider than 1024 or taller than 576) `upscalesLowResolutionVideo` now runs Lanczos-3, or EWA Lanczos with
+  `ewaLanczos`. On 13 scenes, 720p to 4K, VMAF NEG rose from 63.7 to 83.6 clean and from 58.0 to 67.3 after
+  x264 CRF 20, and the stage costs 1.3 ms a frame on an M1 instead of 20 ms. The 1.5x ML pass sharpened
+  past the picture and left halos. SD keeps super resolution and MetalFX, which scored higher on MPEG-2
+  compressed DVD frames (49.2 against 46.0). 720p also no longer needs MetalFX, so an A12 or tvOS before
+  27.2 upscales it too. `UpscaleStatus.scaler` reads `.lanczos` for these sources.
+
+### Fixed
+
+- **Matroska fonts no longer wait 10 s on a file with FLAC audio (AE#1246).** A FLAC block of 4096 samples at 48 kHz lasts 85.33 ms, and Matroska stores it in whole milliseconds, so the packets leave a 1 ms gap every few frames. The software path had no sample geometry for FLAC, so `bufferedPosition` stopped at the first gap, never reached the 15 s cushion, and the font reader always ran into its 10 s cap. FLAC whose STREAMINFO declares one block size now gets the same sample clock as AAC. Measured with `aetherctl play --sw` over HTTP on a HEVC + FLAC 2.1 file with 50 fonts: the fonts landed 10.6 s after the start before, 0.6 to 0.7 s after. Cached seeks on such files now join the same gaps too, since the sample clock proves them. Reported and measured by @samimt55.
+
+- **A short network dropout no longer costs a VOD item or a live channel (bursty networks, airplane Wi-Fi).** A satellite link handing over goes silent for 10 to 15 s. Two timers ran out inside that gap:
+  - **VOD.** The stall watchdog nudged AVPlayer at 6 s and replaced its item at 12 s, while AVPlayer still had a request open on the loopback for the segment the producer was waiting on, and `AVIOReader` replaces a silent connection only after 20 s. The ladder now holds while such a request waits on the producer and its client is still connected, for at most 30 s from the stall (about 36 s to item replacement if a `-15628` loader died with a request still open). Live is unchanged (#405). See [Architecture › A stall while AVPlayer waits on the loopback](docs/architecture-native.md#a-stall-while-avplayer-waits-on-the-loopback).
+  - **Live HLS ingest.** A request that could not reach the origin was retried for 12 s and then ended the ingest, just before the network came back. After the first delivered segment, link-outage transport errors (`timedOut`, `networkConnectionLost`, `notConnectedToInternet`, `cannotFindHost`, `dnsLookupFailed`, `dataNotAllowed`, `internationalRoamingOff`) are now retried for 28 s. Tunes, 5xx answers, and origin-side failures such as `cannotConnectToHost` or TLS errors keep 12 s, so a channel that is dead at tune still fails over fast. An origin that hangs mid-stream looks like a lost link and takes the 28 s too. On the native path the stall ladder can still retune once AVPlayer's buffer and its 12 s run out. See [Formats › HLS live ingest](docs/formats.md#hls-live-ingest).
+- **A Matroska clip that keeps its source timestamps plays to its end (AE#1236).** ffmpeg writes such a
+  file's Duration as the end timestamp, so a 15.8 s clip cut at 3904.5 s reported 1:05:20. The plan then
+  listed 523 segments for three, playback stalled in a reload loop about 1 s before the real end, and a
+  resume near the end never showed a frame. The demuxer now reads the end from the Cues and reports the span
+  (15.77 s), on the native route and on the software and audio hosts. A file mkvmerge wrote, which states
+  the span already, is unchanged.
+- **Night mode keeps E-AC-3 JOC heights on iOS and macOS too.** The bed route for shaped E-AC-3 JOC was tvOS
+  only, because iOS and macOS open the system's Atmos decoder only after it is registered. Now a native load
+  with such a shaping and an E-AC-3 track registers it first (up to 1 s, once per process, started after the probe so most of it overlaps the load), and the software
+  host decodes the bed instead of handing the renderer the compressed stream, which nothing could shape.
+- **A pause no longer costs the line-art upscaler for the rest of the process.** The GPU comes back from a pause
+  at a low clock, and the budget check counted the first frames after it: an anime on an Apple TV 4K fell from
+  line art to Lanczos right after a 35 s pause, and every later load and a manual re-enable stayed on Lanczos
+  until the app restarted. Now a stage that kept up gets 96 frames of warm-up after more than 1.5 s without a
+  frame, a line-art overrun counts for later stages only once it happened in two, and turning upscaling on
+  again through a session correction forgets every remembered overrun.
+
+- **Night mode and dialogue lift keep Atmos heights.** Any active audio shaping sent TrueHD Atmos, DTS:X and
+  E-AC-3 JOC through the channel bridge, so they played their 7.1 or 5.1 presentation without heights. Now, with no
+  channel cap and no binaural, the bed is rendered as without shaping and shaped there (`BedShaper`): TrueHD
+  Atmos and DTS:X on both routes, E-AC-3 JOC through the system's Atmos decoder (on the AVPlayer route a
+  new `EAC3JOCBedBridge` delivers it as 24-bit PCM instead of stream copy). Needs `objectAudioRendering` on. A
+  cap of 8 counts as no cap, and a bed whose filter graph cannot be built keeps the channel bridge, which shapes.
+- **The shaping filter graph builds for a 9.1.6 bed.** It named the layout in a 64-byte buffer, which a 16-channel
+  speaker list overran, so the graph was refused and the bed played without dynamics.
+- **Night mode and dialogue lift no longer fold a 7.1.4 or 9.1.6 PCM bed to 7.1.** Any active audio shaping
+  folded the bed first, which cost its heights and also the tvOS Atmos output activator. On a Sonos Arc, whose
+  HDMI route takes 2 channels of PCM without the activator, the shaped 7.1 played as stereo. Now the compressor,
+  the dialogue lift and loudness run on the bed itself (24-bit PCM on the AVPlayer route, float on the software
+  host), so it keeps every channel and the activator. Only a channel cap of 7 or fewer folds it, and binaural
+  still renders from the full bed.
+
+- **A stereo 3D ASS track keeps both copies of each line.** Such a track draws every line twice, once per eye: same timing and text, two `\pos` anchors. The subtitle dedupe compared only time and text, so it dropped the second copy and the host got the line for one eye only. That hit embedded tracks, and external tracks whose overlay is backfilled from the native rendition store. Placement now counts too. A re-decode after a seek is still dropped, and the WebVTT rendition still serves the line once, since it carries no placement. See [Formats › How the cue list stays correct across seeks](docs/formats.md#how-the-cue-list-stays-correct-across-seeks) and [Formats › Native subtitle renditions](docs/formats.md#native-subtitle-renditions-webvtt-for-pip-airplay-and-external-display).
+- **MetalFX is a weak load on tvOS (AE#1253).** Built with the tvOS 27.0 SDK (Xcode 27.1), whose
+  MetalFX headers carry no tvOS mark, the engine linked MetalFX as a required library, although every
+  use sits behind `#available(tvOS 27.2, *)`. An Apple TV without MetalFX would then not start the app.
+  Both import sites are `@_weakLinked` now, so the load is `LC_LOAD_WEAK_DYLIB` whatever the SDK says.
+- **The FEL curve fold works on `hev1` MP4s whose `hvcC` lists no parameter sets (AE#1233).** The fold's base-layer decoder opened only from the stream's configuration record. With no VPS, SPS or PPS in the `hvcC`, VideoToolbox returned `sessionCreationFailed(-4)`, the fold reported `.failed` and no scene was fitted. It now opens from the keyframe's in-band parameter sets when the record fails, as the enhancement decoder does. On one such Profile 7 FEL MP4, all 17 scenes now fit (none did before). See [Dolby Vision FEL › Where the base decoder opens from](docs/dolby-vision-fel.md).
+- **Stage 2 of the stall watchdog no longer reads AVPlayer's clock synchronously on the main actor (AE#422).** Stage 2 now reads the rendered-position mirror like stage 1, instead of a sync `currentTime()` that can block the main actor while the media server is stuck, matching the recovery anchor (#115). See [Architecture › Keeping AVPlayer from timing out](docs/architecture-native.md#keeping-avplayer-from-timing-out).
+
+### Performance
+
+- **The cue prewarm runs only where a seek loads an index, and seeks near the start.** Every seekable VOD source got a bounded seek to its middle before the segment plan. Only Matroska (Cues after the clusters) and ASF read their index on a seek. MP4, MOV and AVI have theirs after the open, and MPEG-TS, M2TS and disc titles have none, so there the seek bought nothing: on a remote MPEG-TS it was a byte-space binary search that could run to the 10 s cap. Now `cuePrewarmCanLoadIndex` skips it for those, a Matroska file whose Cues come first skips it too, and the seek that remains targets 1 ms past the first keyframe the open indexed. It lands in the head the open already read, and a file with no Cues no longer scans to the middle. Whether the seek left a usable index, not whether it hit the cap, now records the file for the AE#1095 Resume memo. The subtitle side reader follows the same rule: it no longer seeks to the middle of every file before it positions itself. See [Architecture › Segment plan](docs/architecture-native.md#segment-plan).
+
+- **A load asks VideoToolbox about the same format once.** The Dolby Vision dual-layer gate, the routing policy and the undecodable-format gate each built a throwaway hardware session for the stream, up to four on the main actor for a Profile 7 title. The gate now asks once per load, and the routing gates remember a format that got a hardware session for the life of the process. A refusal is never remembered, so the AE#348 re-ask after a panel switch still probes. See [Formats › High profiles without a hardware decoder](docs/formats.md#high-profiles-without-a-hardware-decoder).
+
+- **Progressive segment delivery wakes on the producer's writes instead of polling, and the loopback sets `TCP_NODELAY`.** The reader of a segment being written polled its file every 20 ms and allocated a buffer for every chunk. It now sleeps until the muxer reports a write, a seal or an abandon (250 ms fallback), reuses one buffer, and ends at once when the client has closed the connection. Accepted connections disable Nagle's algorithm, so the small size-line and CRLF sends of each chunk no longer wait for the client's delayed ACK. No send timeout was added: a paused AVPlayer stops reading, and a timed-out send would end a healthy connection. See [Architecture › Serving a segment while it is written](docs/architecture-native.md#serving-a-segment-while-it-is-written).
+
+- **HDR scrub stills and I-frame JPEGs keep their tone-map graph instead of building one per still.** Every HDR still built and freed a full libavfilter graph (zscale, tonemap, zscale), which was about 3.6 of the 4.1 ms a 1080p still took on an M3 Max. The cache-backed scrub stills now share one graph across segments while the source, size and colour tags stay the same, and the I-frame JPEG builder shares one across its fragments. A kept graph gives the same pixels. The JPEG builder also skips its redraw when the picture is already 8-bit sRGB at the JPEG's size, and a native scrub still names its init by a generation number instead of base64-encoding the whole init on every request. See [Architecture (native) › Trick play and scrub stills](docs/architecture-native.md#trick-play-and-scrub-stills).
+
+- **Software playback copies each packet's payload twice on the way to the decoder, down from five.** On the memory packet store (tvOS, and the live audio read-ahead everywhere) a packet was copied out of the demuxer, into a record, into the store, out of it and into the decoder's packet, with four allocations. The intake now holds a reference to the demuxer's buffer, the store writes the record straight into its chunk, and the consumer reads it in place into a padded buffer the decoder's packet shares. The disk store goes from three copies to two. The record layout is unchanged. See [Architecture (software) › Software VOD compressed packet cache](docs/architecture-software.md#software-vod-compressed-packet-cache).
+
 ## [7.81.0] - 2026-12-09
 
 ### Added

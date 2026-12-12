@@ -196,7 +196,7 @@ The only rewrite happens as the bytes are served: each moof gets the virtual fil
 - **Subsegment cache.** Each file keeps at most two 4 MiB blocks plus the one in flight, so 12 MiB per file where subsegments reach 4 MiB (4K); a 480p subsegment is about 330 KB. libavformat reads an interleaved file in decode order and switches between a video fragment and the audio fragments beside it on every sample, so without the cache each return to the video file would be a fresh request.
 - **Whole subsegments only.** A body cut off part-way (a dropped connection still ends in a 206 that starts in the right place) is asked for again from where it stopped, up to 8 times per fetch. A fetch that cannot be completed fails instead of serving the short part as the end of the subsegment.
 - **Fetch log.** The first 12 fetches of each reader are logged with their range, size and time (`[DASH] fetch #n`). The numbers behind these rules are in [Measurements](measurements.md#dash-subsegment-fetches-ae1212).
-- **No cue prewarm.** A seekable file normally gets a seek to its middle before the segment plan is built, which is how libavformat loads an MKV's Cues or an MP4's `stss` (see [Segment plan](architecture-native.md#segment-plan)). The virtual MP4 has neither: it is fragmented, and libavformat indexes it one fragment at a time, so the seek would add only the fragment at the middle. The native route skips it for a DASH source (AE#1075). Measured on a 10 minute presentation behind an origin with 80 ms latency and 4 MB/s, the seek cost about 5.7 MB and 2 s before `readyToPlay`, and the plan came out the same without it.
+- **No cue prewarm.** A seekable Matroska file gets a seek before the segment plan is built, which is how libavformat loads Cues stored after the clusters (see [Segment plan](architecture-native.md#segment-plan)). The virtual MP4 has none: it is fragmented, and libavformat indexes it one fragment at a time, so a seek would add only the fragment it lands in. The native route skips it for a DASH source (AE#1075). Measured on a 10 minute presentation, when the prewarm still seeked to the middle, behind an origin with 80 ms latency and 4 MB/s, the seek cost about 5.7 MB and 2 s before `readyToPlay`, and the plan came out the same without it.
 - **Segment plan from the `sidx`.** The video representation's `sidx` says which subsegments start with a random-access point and when. The native route cuts its HLS segments on those points instead of on an even grid that ignores the GOPs (AE#1075, see [Declared boundaries](architecture-native.md#segment-plan)). Measured on a 5 minute presentation with keyframes 1.5 to 9 s apart: every segment decodes on its own (35 of 35, against 25 of 40 on the grid), and seeks to 15, 150 and 285 s land exactly, where the grid landed 1.8 and 3.3 s late.
 - **Software route read-ahead from the interleave.** The software path's read gate normally stops reading once decoded audio is 4 s ahead of the clock or 256 video packets are parked. Interleaved by subsegment, audio can sit a whole audio subsegment ahead of the next video in read order, and video a whole video subsegment ahead of the next audio. So for a DASH source the gate is sized from the `sidx`: the audio lead grows by the longest audio subsegment, and the packet cap covers the 4 s lead plus the longest video subsegment at the stream's frame rate (AE#1079, see `SoftwareReadGateBudget`). Both are clamped at 15 s. Measured at 60 fps: 10 s audio against 4 s video subsegments froze the picture for 3 to 5 s at every audio subsegment while the sound played on, and 10 s video against 2 s audio held the clock at 10 s. Both now play through with the picture on the clock.
 - **Refused, with the reason in the error:** live manifests (`type="dynamic"`), more than one Period, `SegmentTemplate` and `SegmentList` addressing, an initialization segment in a separate file, hierarchical `sidx` (`reference_type` 1), and encryption (`ContentProtection`, `pssh`, `encv` / `enca`). An unplayable audio adaptation set is skipped when the video plays. An unplayable video one fails the load.
@@ -355,6 +355,8 @@ H.264 High 4:2:2 / 4:4:4 / High-10 and HEVC Rext (4:2:2 / 4:4:4 / 12-bit), on ha
 
 AVPlayer accepts these at the HLS CODECS level and the item reaches `readyToPlay`, but the native path then renders nothing. So at load the engine tries a `VTDecompressionSession` for the exact format (`VTCapabilityProbe.canHardwareDecode`). When that fails, it routes the source to libavcodec, which decodes it (#2). Apple Silicon has hardware decoders for all of these and keeps them native, except H.264 4:2:2 / 4:4:4 on tvOS.
 
+The routing gates remember a format a hardware session was built for, for the life of the process (`VTCapabilityProbe.routingVerdict`, keyed on codec, profile, level, pixel format, size and config record). A refusal is never remembered: it can be passing (the probe taken while the panel switches, AE#348), and the load asks again. Within one load the Dolby Vision dual-layer gate asks once. Before, a Profile 7 load built up to four throwaway sessions on the main actor. The software host still probes for itself, because it opens a decoder with no software fallback.
+
 **H.264 4:2:2 and 4:4:4 VOD on tvOS go to software without the probe.** There VideoToolbox builds a session for the config record, so the probe answers yes, but the item does not show a picture for a long time. Measured on an Apple TV 4K with H.264 High 4:4:4 Predictive at 720x406: `readyToPlay` and playing, and the first picture 33.5 s later. libavcodec decodes the same file in real time. So on tvOS H.264 whose pixel format is 4:2:2 or 4:4:4 routes to libavcodec ahead of the probe. The pixel format decides, not the profile number: x264 writes High 4:4:4 Predictive (244) for lossless 4:2:0 too, and that plays natively. Only when the probe found no pixel format do profiles 122 (High 4:2:2), 244 (High 4:4:4 Predictive) and 44 (CAVLC 4:4:4 Intra) stand in. Only the Apple TV was measured, so iOS, macOS and visionOS keep the probe's answer. An unknown profile without a pixel format changes nothing. The rule runs inside the same gate as the probe, which H.264 consults on VOD only (`consultsUndecodableFormatGate`), so a live H.264 4:4:4 channel on tvOS still takes the native path; a live measurement is needed before the rule covers it. With `softwarePathHardwareDecode` on, these streams still decode on the CPU there, since the hwaccel would hand them back to the same hardware decoder.
 
 The probe only judges a config record that carries its parameter sets out of band (in the record itself). A source with in-band VPS/SPS/PPS only (`hev1`, `numOfArrays = 0`) gives VideoToolbox no SPS to build a session from. A failed session there says nothing about hardware support, so those sources keep the native path (AetherPlayer#2).
@@ -420,7 +422,7 @@ Film put on NTSC video with its 3:2 pulldown baked into the pictures (hard telec
 
 SDR video below 1080p can be upscaled to the display's pixel size on the software host. It is opt-in with `LoadOptions.upscalesLowResolutionVideo` (#846). The default scaler is VideoToolbox super resolution plus MetalFX. `upscaleScaler = .lineArt` runs a network made for drawn content instead (Anime4K mode A, 8 or 10 bit, up to 1080p; AE#1039). HDR, Dolby Vision and AirPlay routes are not upscaled. See [api › `upscalesLowResolutionVideo`](api.md#upscaleslowresolutionvideo).
 
-SDR 1080p has its own opt-in, `LoadOptions.upscalesFullHDVideo`, which scales with Lanczos-3 (8 or 10 bit). See [api › `upscalesFullHDVideo`](api.md#upscalesfullhdvideo).
+SDR 1080p has its own opt-in, `LoadOptions.upscalesFullHDVideo`, which scales with Lanczos-3 (8 or 10 bit), or with libplacebo's EWA Lanczos filters when `ewaLanczos` is set. See [api › `upscalesFullHDVideo`](api.md#upscalesfullhdvideo).
 
 ### Files with broken timestamps or bitstreams
 
@@ -439,6 +441,7 @@ Some files carry timestamps or bitstreams that a player would show wrongly. The 
 | HDR (PQ, HLG or Dolby Vision) whose MP4 crops the picture with a `clap` box, such as a 2.40:1 film stored as 3840x2160 with a `clap` of 3840x1600. AVFoundation squeezes the whole frame into the `clap` instead of cropping | Leaves the crop out of the init segment, so the full frame plays with its bars (`MP4SegmentMuxer.dropsSourceCleanAperture`). SDR, and a crop of 16 lines or less, keeps the `clap` | Black bars show that the `clap` would have hidden | [Below](#hdr-with-a-clap-crop) |
 | 24p film stamped with 2:3 pulldown times, 50 and 33 ms per frame (Sodalite#236) | Puts each frame on its 24p slot on the native route (`PulldownCadenceRetimer`) | None | [architecture › 2:3 pulldown timing on 24p film](architecture-native.md#23-pulldown-timing-on-24p-film) |
 | Dolby Vision where some frames carry no RPU (a remux that lost the RPU and enhancement layer on 11 of every 24 frames). Apple's DV decoder drops such a frame and every frame that references it, so the picture moved once a second | Appends the last RPU seen to each frame without one, after the Profile 7 conversion (`DoviRpuGapFiller`). Frames before the first RPU, and from a keyframe without one on, are left alone | None, the stream stays Dolby Vision. A frame right after a cut can carry the previous frame's trims | [Below](#dolby-vision-frames-without-an-rpu) |
+| Matroska cut out of a longer file with its timestamps kept, where ffmpeg wrote the Duration as the end timestamp (a 15.8 s clip starting at 3904.5 s declares 3920.3 s). mkvmerge writes the span for the same cut, and the header cannot tell the two apart (AE#1236) | Reads the end from the Cues: when the last indexed keyframe lies at or just before the declared value and far short of start plus declared, `duration` is the declared value minus the start. The start has to exceed 30 s (or two of the largest Cue gaps), since the two readings differ by exactly the start. The native route decides after its cue prewarm, the software and audio hosts load the Cues first with one seek to the content start. Chapters take their last end from the corrected duration | One seek on the software and audio hosts for a Matroska file that starts past 30 s and declares more than its start, none otherwise | |
 | A declared frame rate that is not a standard rate (mkvmerge writes the first frame's duration, so such a file declares 20 fps) | Measures the rate on the head packets the probe already queued and uses that (23.976 here) for the display switch, the master's `FRAME-RATE` and the frame grid | None | |
 
 On the pulldown clip, 587 of 606 frame steps came out at exactly 41.7 ms, where every step had been 50 or 33. Content that is not film (true 30p or 60p, constant-rate stretches) is untouched.
@@ -695,7 +698,7 @@ With `LoadOptions.forceDolbyVisionOnNonDVDisplay` (experimental, default off, AE
 - **Why it works.** The bitstream never changes, only the container's claim about it. A Profile 8.1 RPU already carries the mapping out of its own HDR10 base layer, so the composer does not need the container to describe that layer.
 - **Why it is experimental.** This is not what the profile field means. A decoder that read the base layer's colorimetry from the profile rather than from the RPU would decode IPT out of YCbCr: the green / violet cast of #4 and #176.
 - **Scope.** Profile 8.1, and Profile 7 once converted to it. Profile 8.4's base layer is HLG, and a profile-5 `dvcC` over an HLG `colr` is a container that contradicts itself.
-- **HDR10+ in the same file.** The forced route gives up the HDR10+ a Profile 8.1 base layer may carry, because the panel then receives composed HDR10. With `LoadOptions.preferHDR10PlusOverForcedDolbyVision`, the load checks the head of the video stream first, and a source with HDR10+ keeps the default route, so an HDR10+ panel gets it (Sodalite#245).
+- **HDR10+ in the same file.** The forced route gives up the HDR10+ a Profile 8.1 base layer may carry, because the panel then receives composed HDR10. With `LoadOptions.preferHDR10PlusOverForcedDolbyVision`, the load checks the head of the video stream first, and a source with HDR10+ keeps the default route, so an HDR10+ panel gets it (Sodalite#245). With `hdr10PlusHandling = .strip` there is no HDR10+ to keep, so the scan is skipped and the forced route stands.
 
 #### Base layer only: `dolbyVisionHandling = .baseLayerOnly`
 
@@ -820,6 +823,17 @@ HDR10+ metadata (ST 2094-40) stays in the HEVC bitstream as user-data-registered
 - It is debounced across producer restarts, so a scrub does not re-fire it.
 - Hosts can drive an HDR10+ badge or analytics hook off the `$videoFormat` transition.
 
+**Removing HDR10+.** `LoadOptions.hdr10PlusHandling = .strip` presents an HDR10+ source as plain HDR10.
+
+- **Native path.** Before the packet is muxed (and in the keyframes of the I-frame playlist), the producer removes each SEI message that carries a valid ST 2094-40 payload (judged with the same validator the detection uses), and `AV_PKT_DATA_DYNAMIC_HDR10_PLUS` side data. Only those messages go. Mastering display, content light level, A53 captions and any other message in the same SEI unit stay, and a unit left with no message is dropped. This covers H.264 and HEVC, other codecs pass unchanged. A malformed packet passes unchanged.
+- **Software host.** No frame carries `kCMSampleAttachmentKey_HDR10PlusPerFrameData`, and the tone mapper treats every frame as plain HDR10.
+- The strip runs before the detection, so `videoFormat` stays `.hdr10`.
+- Dolby Vision RPUs, the static HDR10 metadata and every other NAL unit stay.
+- **With the forced Dolby Vision route.** A stripped session has no HDR10+ to keep, so `preferHDR10PlusOverForcedDolbyVision` never makes `forceDolbyVisionOnNonDVDisplay` yield. The load skips the head scan and takes the forced route as if the source carried none.
+- **Not on `nativeRemoteHLS`.** That route hands AVPlayer the origin's own segments, which the engine never touches, so their HDR10+ stays.
+- **Switched mid-session.** A correction through `reloadAtCurrentPosition(applying:)` drops the HDR10+ label the old session found. The rebuilt session sets it again only where it keeps HDR10+.
+- A host uses it to show the same title with and without the dynamic metadata, or for a panel that handles HDR10+ badly. The default is `.keep`.
+
 **The metadata probe.** The opt-in metadata probe uses the same structural validator.
 
 - Codec metadata framing, registered T.35 identifiers and the complete ST 2094-40 payload must all be valid. A matching byte sequence inside compressed picture data is not metadata.
@@ -931,7 +945,9 @@ What the engine does with it:
 - **Order.** The track leaves in CoreAudio's order for its bed, the order `PCMBedPacker` writes the engine's own rendered bed in, so it reads back as `Atmos_7_1_4` / `Atmos_9_1_6`, the format that bed was measured in ([PCM or APAC](#pcm-or-apac)).
 - **tvOS.** On an all-HDMI route the AVPlayer route and the software host run `AtmosOutputActivator`, as for a rendered bed. Without it some sinks stay on stereo PCM.
 - **Audio-only playback** keeps the width too, but runs no activator, the same as for a rendered bed there. Not measured on a sink yet.
-- **Shaping.** Any active `AudioShaping` folds the bed to 7.1 first, and shaping then runs as for any 7.1 source (FLAC, or a smaller cap). Binaural is the exception. It renders from the source's own layout, as for any source, so a bed reaches the binaural renderer at full width. The fold keeps every speaker: libswresample folds the heights, and the wides fold into front and side as in any [channel cap](#audio-shaping). A cap of 8 is no cap, as before, so the bed keeps its width. Shaping at the full 12 or 16 channels is not supported.
+- **Shaping.** Dialogue lift, night mode and loudness run on the bed itself, so it keeps its width, its heights and the activator. The compressor is linked across all 12 or 16 channels, and the dialogue lift raises the front centre as in any layout.
+- **A channel cap folds it.** A cap of 7 or fewer folds the bed to 7.1 first, then to the cap (FLAC). The fold keeps every speaker: libswresample folds the heights, and the wides fold into front and side as in any [channel cap](#audio-shaping). A cap of 8 is no cap, so the bed keeps its width.
+- **Binaural** renders from the source's own layout, as for any source, so a bed reaches the binaural renderer at full width.
 - **Anything else above 8 channels** plays as stereo, as before, and the log says why (`cannot keep its width: …`). That includes any bed under `.surroundCompat`, 5.1.4, 7.1.2 and FFmpeg's own `9.1.6`, which names its extra front pair FLC/FRC (CoreAudio's Lc/Rc) where the Atmos 9.1.6 bed has wides (WL/WR).
 - **If the PCM track cannot be built,** the FLAC fallback carries 7.1, everything else folded in, wides included.
 
@@ -1050,11 +1066,19 @@ On an integer output (the FLAC bridge) libswresample scales its fold so no outpu
 
 **Requirements.** The graph (`AudioShapingGraph`) needs FFmpegBuild 3.11.0 or later, which adds `abuffer`, `abuffersink`, `aformat`, `aresample`, `pan`, `dialoguenhance`, `acompressor` and `alimiter`. The loudness target needs no filter of its own (it is Swift, `LoudnessNormalizer`). Where the graph cannot be built, the remix still applies and the log says the dynamics do not; the loudness target is then off as well, because without the limiter its gain could clip.
 
-**What it costs.** Shaping needs PCM.
+**What it costs.** Shaping needs PCM. While it is active, a stream-copied track is decoded and bridged. Turning shaping off goes back to stream copy.
 
-- While it is active, a stream-copied track is decoded and bridged, so Atmos (E-AC-3 JOC) and every bitstream that would otherwise pass through arrive as their channel bed.
-- On the software host the compressed E-AC-3 JOC route and the object render are skipped (binaural on its own keeps the object render, see below).
-- Turning shaping off goes back to stream copy.
+**Atmos keeps its heights under shaping** when the shaping has no channel cap and no binaural, which are the two things that fold a bed (`shapesBedInPlace`). Night mode, a dialogue lift and a loudness target then run on the speaker bed itself (`BedShaper`), every channel of it: the compressor is linked across the bed, the dialogue lift raises its centre.
+
+| Source | Under such shaping |
+|---|---|
+| TrueHD Atmos, DTS:X | Rendered into the bed as without shaping (`objectAudioRendering` on), the bed shaped before it is packed or encoded (`ShapedBedSink`). Both routes. |
+| E-AC-3 JOC, software host | The system decoder renders the bed (`SoftwareEAC3AtmosDecoder`), shaped as it leaves. On iOS and macOS this replaces the compressed hand-off, which has no PCM to shape, after the Atmos decoder is registered (once per process). |
+| E-AC-3 JOC, AVPlayer route | Not stream-copied, since AVPlayer would decode it unshaped. The system decoder renders the bed instead (`EAC3JOCBedBridge`), shaped and delivered as 24-bit PCM (`ipcm`), with the Atmos output activator. Needs `objectAudioRendering` on and a PCM route; over AirPlay (APAC) it takes the channel bridge. A gap in the source is filled with silence, as on the channel bridge. |
+| Registering the decoder | iOS and macOS open the system's `ec+3` decoder only once the Atmos decoder is registered in the process (`AtmosDecoderPrimer`, which holds a player for 1 s). A native load with such a shaping, object rendering on, a PCM route and an E-AC-3 track that plays starts it after the probe and waits for the rest right before the session starts, once per process. A cancelled load leaves it running for the next one. On the AVPlayer route a session built without it keeps the channel bridge. tvOS needs no registration. A converter that still refuses keeps the channel bridge (the 5.1 core). |
+| 7.1.4 / 9.1.6 PCM | Shaped at its width (see [Wide PCM](#pcm-wider-than-71)). |
+
+A cap of 8 counts as no cap here, as everywhere in shaping. A channel cap below 8 or binaural folds the bed as before: the stream's 7.1 or 5.1 presentation through the channel bridge (binaural on its own keeps the object render, see below). Live sessions always take the channel bridge. If the filter graph cannot be built for the bed, the bed route is not taken either: the channel bridge or PCM decode then applies the shaping, so night mode never plays unshaped.
 - Where AVPlayer owns the audio (`.remoteBypass`, the native audio-only host) there is no PCM to shape, and `$audioShapingState` reads `.unavailable`.
 
 ### Binaural for headphones
@@ -1673,7 +1697,7 @@ A second subtitle channel can run alongside the primary, for bilingual playback 
 
 ### How the cue list stays correct across seeks
 
-**Multiple rects and dedupe.** A single packet can carry several rects (subtitle regions; PGS often puts signs/songs at the top and dialogue at the bottom). It becomes several cues with the same time range, and the host renders all of them. Cues are inserted in sorted order. Events re-emitted after a seek dedupe by time range plus content, so two simultaneous speaker lines with identical timing both survive, and the list does not grow on rewind.
+**Multiple rects and dedupe.** A single packet can carry several rects (subtitle regions; PGS often puts signs/songs at the top and dialogue at the bottom). It becomes several cues with the same time range, and the host renders all of them. Cues are inserted in sorted order. Events re-emitted after a seek dedupe by time range plus content, so the list does not grow on rewind. Two simultaneous speaker lines with identical timing differ in content, so both survive. Placement counts too, so the two copies of a stereo 3D ASS line (same text at two `\pos` anchors, one per eye) both survive.
 
 **Ending a PGS cue.** A PGS composition carries no end of its own. It is published with FFmpeg's open-ended placeholder end (`end_display_time = UINT32_MAX`) and closed at its successor composition or clear, which the packet store normally holds before the drain reaches it (#362). A seek past a still-open cue closes it at the start of the seek's reconstruction window (#357), so it never covers the new playhead. An authored duration is never touched.
 
@@ -1702,6 +1726,7 @@ How the store ends cues, finds holes and proves a landing: [architecture › Sub
 - A lazy per-selection reader still covers AVKit's ~240 s forward `.vtt` prefetch beyond the produced region.
 - Load-declared external tracks (#88) have no demuxable stream to tap. Their store is filled by one whole-file decode at load and marked finished, so their rendition only ever serves complete `.vtt` files (the order of those decodes and how a select waits for them are under [External subtitle files as first-class tracks](#external-subtitle-files-as-first-class-tracks)).
 - The renditions strip ASS markup at serve time, so PiP shows plain text in the system caption style. The host overlay keeps full styling with `preserveASSMarkup` ([Authored ASS styling](#authored-ass-styling)).
+- A line placed at two `\pos` anchors at once (stereo 3D ASS, one copy per eye) is served once, since a rendition carries no placement. The store keeps both copies, so an external track's overlay backfill gets both.
 
 #### Routing scope
 
@@ -2145,6 +2170,15 @@ A live HLS upstream can be ingested directly via `HLSLiveIngestReader` (a public
   - AES-128 clear-key segments (below).
 - **AES-128.** Clear-key segments (`EXT-X-KEY:METHOD=AES-128`, the standard FAST-channel scheme) are decrypted in-line by `HLSSegmentDecryptor`. The key is fetched once per clip and memoised, and each segment is decrypted (AES-128-CBC / PKCS7) before demux. When the segment or key origin has a request cap, each segment fetch finishes before its key request starts. This is standard HLS clear-key, not FairPlay / Widevine.
 - **Refused** with a typed `HLSIngestError`, so the host can fall back to a server-mediated URL: SAMPLE-AES, keyless AES-128 (no `URI`), and a key-fetch / decrypt failure.
+- **Retries.** A playlist refresh, segment or key request that fails is retried within a budget that depends on the failure, counted from the first failure:
+
+  | Failure | Budget |
+  | --- | --- |
+  | A refusal (429, 503, 509) | 60 s (`refreshRetryBudget`) |
+  | Any other 5xx, an origin-side transport error (such as `cannotConnectToHost` or TLS failure), or any link outage before the first segment was delivered | 12 s (`unreachableRetryBudget`) |
+  | A link-outage transport error (`timedOut`, `networkConnectionLost`, `notConnectedToInternet`, `cannotFindHost`, `dnsLookupFailed`, `dataNotAllowed`, `internationalRoamingOff`) after the first segment was delivered | 28 s (`midStreamNetworkLossRetryBudget`) |
+
+  The last row is the viewer's own network more often than not. A satellite link handing over (airplane Wi-Fi) goes silent for 10 to 15 s and then carries on, and the 12 s budget used to end such a channel just before it resumed. A tune, any 5xx, and origin-side transport errors (such as `cannotConnectToHost` or TLS failures) keep 12 s, so a channel that is dead at tune still fails over fast. The cost sits mid-stream: an origin that stops answering without refusing (it times out) or a CDN host that stops resolving looks like a lost link, so it takes the 28 s too before the host's fallback gets a turn. A reader the live reopen builds starts over at 12 s. On the native path the stall ladder can retune before the 28 s run out ([Architecture › A stall while AVPlayer waits on the loopback](architecture-native.md#a-stall-while-avplayer-waits-on-the-loopback)).
 
 #### fMP4 segments (`EXT-X-MAP`)
 
