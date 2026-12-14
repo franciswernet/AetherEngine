@@ -32,12 +32,30 @@ enum AudioRouteDescription {
             + "multichannelContent=\(session.supportsMultichannelContent) ports=[\(ports)] "
             + "latency=\(String(format: "%.0f", session.outputLatency * 1000))ms "
             + "io=\(String(format: "%.1f", session.ioBufferDuration * 1000))ms"
+            + layoutsFragment(session)
         #else
         return nil
         #endif
     }
 
     #if os(iOS) || os(tvOS)
+    /// ` layouts=[…]`: the channel layouts the route says it can take (Dolby's AirPlay guide: an Atmos tag here is
+    /// how an app learns the receiver can do Atmos). Empty while the session is inactive, so absent then.
+    private static func layoutsFragment(_ session: AVAudioSession) -> String {
+        guard #available(iOS 18.0, tvOS 18.0, *) else { return "" }
+        let tags = session.supportedOutputChannelLayouts.map { layout -> String in
+            switch layout.layoutTag {
+            case kAudioChannelLayoutTag_Atmos_7_1_4: return "atmos7.1.4"
+            case kAudioChannelLayoutTag_Atmos_7_1_2: return "atmos7.1.2"
+            case kAudioChannelLayoutTag_Atmos_5_1_4: return "atmos5.1.4"
+            case kAudioChannelLayoutTag_Atmos_5_1_2: return "atmos5.1.2"
+            case kAudioChannelLayoutTag_Stereo: return "stereo"
+            default: return "tag\(layout.layoutTag)"
+            }
+        }
+        return tags.isEmpty ? "" : " layouts=[\(tags.joined(separator: ","))]"
+    }
+
     private static func portDescription(_ port: AVAudioSessionPortDescription) -> String {
         var fields = ["ch=\(port.channels?.count ?? -1)"]
         if let labels = port.channels?.map(\.channelLabel), !labels.isEmpty {
